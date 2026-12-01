@@ -214,6 +214,32 @@ public class IdentityController {
         return present(findAccount(accountId));
     }
 
+    @GetMapping("/internal/session/role")
+    public Map<String, Object> internalSessionRole(HttpServletRequest request) {
+        requireServiceToken(request);
+        Map<String, Object> session = require(request, null, false);
+        if ("true".equalsIgnoreCase(request.getHeader("X-SGA-Write-Request"))) {
+            verifyCsrf(request, string(request.getHeader("X-CSRF-Token")), string(session.get("csrfHash")));
+        }
+        return Map.of("role", session.get("role"));
+    }
+
+    @PatchMapping("/internal/people/{personId}/status")
+    @Transactional
+    public Map<String, Object> synchronizePersonStatus(@org.springframework.web.bind.annotation.PathVariable long personId,
+            @RequestBody Map<String, Object> body, HttpServletRequest request) {
+        requireServiceToken(request);
+        if (!"INACTIVO".equals(body.get("status"))) fail(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", "Solicitud interna inválida.");
+        List<Map<String, Object>> administrators = jdbc.queryForList("SELECT id FROM account WHERE person_id=? AND role='ADMINISTRADOR' AND status='ACTIVO'", Long.toString(personId));
+        if (!administrators.isEmpty()) {
+            jdbc.queryForList("SELECT pg_advisory_xact_lock(881223)");
+            for (Map<String, Object> administrator : administrators) preserveAdministrator(((Number) administrator.get("id")).longValue());
+        }
+        Integer updated = jdbc.update("UPDATE account SET status='INACTIVO' WHERE person_id=?", Long.toString(personId));
+        jdbc.update("DELETE FROM account_session WHERE account_id IN (SELECT id FROM account WHERE person_id=? AND status='INACTIVO')", Long.toString(personId));
+        return Map.of("updatedAccounts", updated == null ? 0 : updated);
+    }
+
     private void verifyActivePerson(String personId) {
         String serviceUrl = System.getenv("PEOPLE_SERVICE_URL");
         String serviceToken = System.getenv("SERVICE_API_TOKEN");
@@ -265,6 +291,7 @@ public class IdentityController {
         result.put("mustChangePassword", current.get("must_change_password"));
         result.put("expiresAt", current.get("expires_at").toString());
         result.put("csrfToken", current.get("csrf_token"));
+        result.put("csrfHash", current.get("csrf_hash"));
         result.put("tokenHash", digest(token));
         return result;
     }
@@ -277,9 +304,19 @@ public class IdentityController {
         boolean sameOrigin = origin != null && forwardedHost != null && origin.equals(forwardedProto + "://" + forwardedHost);
         boolean configuredOriginAllowed = origin != null && configuredOrigin != null
                 && origin.equals(configuredOrigin.replaceAll("/+$", ""));
-        if (supplied.isBlank() || (!sameOrigin && !configuredOriginAllowed)
+        boolean nativeOrigin = origin == null && "true".equalsIgnoreCase(request.getHeader("X-SGA-Native-Client"));
+        if (supplied.isBlank() || (!sameOrigin && !configuredOriginAllowed && !nativeOrigin)
                 || !MessageDigest.isEqual(digest(supplied).getBytes(StandardCharsets.US_ASCII), expectedHash.getBytes(StandardCharsets.US_ASCII))) {
             fail(HttpStatus.FORBIDDEN, "CSRF_REJECTED", "No fue posible validar el origen de la solicitud.");
+        }
+    }
+
+    private void requireServiceToken(HttpServletRequest request) {
+        String expected = System.getenv("SERVICE_API_TOKEN");
+        String supplied = request.getHeader("X-SGA-Service-Token");
+        if (expected == null || expected.length() < 32 || supplied == null
+                || !MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), supplied.getBytes(StandardCharsets.UTF_8))) {
+            fail(HttpStatus.UNAUTHORIZED, "UNAUTHENTICATED", "No tienes acceso a este recurso.");
         }
     }
 
