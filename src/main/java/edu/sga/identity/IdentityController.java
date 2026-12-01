@@ -221,7 +221,7 @@ public class IdentityController {
         if ("true".equalsIgnoreCase(request.getHeader("X-SGA-Write-Request"))) {
             verifyCsrf(request, string(request.getHeader("X-CSRF-Token")), string(session.get("csrfHash")));
         }
-        return Map.of("role", session.get("role"));
+        return Map.of("role", session.get("role"), "personId", session.get("personId").toString());
     }
 
     @PatchMapping("/internal/people/{personId}/status")
