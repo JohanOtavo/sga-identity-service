@@ -20,9 +20,12 @@ spring:
       mail:
         smtp:
           auth: ${SMTP_AUTH:true}
+          # Exigir TLS es el valor por defecto. Solo un relevo interno sin TLS, o un
+          # servidor de pruebas, justifica apagarlo, y entonces hay que apagarlo a
+          # proposito: una instalacion que no toque esto cifra el correo.
           starttls:
-            enable: true
-            required: true
+            enable: ${SMTP_STARTTLS:true}
+            required: ${SMTP_STARTTLS:true}
           connectiontimeout: 5000
           timeout: 5000
           writetimeout: 5000
