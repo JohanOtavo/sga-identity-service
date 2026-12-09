@@ -1,5 +1,6 @@
 package edu.sga.identity;
 
+import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -8,6 +9,9 @@ import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
 
 final class PasswordHashes {
+    /** Salt de relleno para derivar una contrasena cuando el correo no tiene cuenta. */
+    static final String ABSENT_ACCOUNT_SALT = "00000000000000000000000000000000";
+
     private static final int ITERATIONS = 210_000;
     private static final int BITS = 256;
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -30,6 +34,12 @@ final class PasswordHashes {
         } finally {
             spec.clearPassword();
         }
+    }
+
+    /** Compara en tiempo constante un resumen ya derivado contra el almacenado. */
+    static boolean hashMatches(String computedHex, String expectedHex) {
+        return MessageDigest.isEqual(computedHex.getBytes(StandardCharsets.US_ASCII),
+                expectedHex.getBytes(StandardCharsets.US_ASCII));
     }
 
     static boolean matches(String candidate, String salt, String expectedHex) {

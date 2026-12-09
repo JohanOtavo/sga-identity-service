@@ -37,8 +37,12 @@ public class IdentityController {
             Map.of("code", "ESTUDIANTE", "label", "Estudiante"));
     private static final Pattern EMAIL = Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
     private final JdbcTemplate jdbc;
+    private final LoginThrottle throttle;
 
-    public IdentityController(JdbcTemplate jdbc) { this.jdbc = jdbc; }
+    public IdentityController(JdbcTemplate jdbc, LoginThrottle throttle) {
+        this.jdbc = jdbc;
+        this.throttle = throttle;
+    }
 
     @GetMapping("/branding")
     public Map<String, Object> branding() {
@@ -73,12 +77,24 @@ public class IdentityController {
         String email = string(body.get("email")).trim().toLowerCase();
         String password = string(body.get("password"));
         if (email.isEmpty() || email.length() > 254 || password.isEmpty()) fail(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", "Ingresa correo y contraseña.");
+        if (throttle.blocked(email)) {
+            fail(HttpStatus.TOO_MANY_REQUESTS, "TOO_MANY_ATTEMPTS",
+                    "Demasiados intentos fallidos. Espera unos minutos antes de volver a intentar.");
+        }
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM account WHERE email=?", email);
-        if (rows.isEmpty() || !"ACTIVO".equals(rows.getFirst().get("status"))
-                || !PasswordHashes.matches(password, string(rows.getFirst().get("password_salt")).trim(), string(rows.getFirst().get("password_hash")).trim())) {
+        Map<String, Object> found = rows.isEmpty() ? null : rows.getFirst();
+        // Derivar siempre la contraseña, incluso sin cuenta: un correo sin registrar debe costar lo
+        // mismo que uno registrado, para que el tiempo de respuesta no delate cuáles existen (RN-29).
+        String salt = found == null ? PasswordHashes.ABSENT_ACCOUNT_SALT : string(found.get("password_salt")).trim();
+        String candidate = PasswordHashes.hash(password, salt);
+        boolean granted = found != null && "ACTIVO".equals(found.get("status"))
+                && PasswordHashes.hashMatches(candidate, string(found.get("password_hash")).trim());
+        if (!granted) {
+            throttle.recordFailure(email);
             fail(HttpStatus.UNAUTHORIZED, "INVALID_CREDENTIALS", "El correo o la contraseña no son correctos.");
         }
-        Map<String, Object> account = rows.getFirst();
+        throttle.clear(email);
+        Map<String, Object> account = found;
         String token = randomToken();
         String csrf = randomToken();
         OffsetDateTime expires = OffsetDateTime.now().plusMinutes(30);
