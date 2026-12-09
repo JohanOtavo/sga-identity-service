@@ -26,9 +26,11 @@ class BootstrapAdminInitializer implements ApplicationRunner {
 
         String salt = PasswordHashes.newSalt();
         jdbc.update("""
-                INSERT INTO account(person_id, email, password_hash, password_salt, role, status, must_change_password)
-                VALUES (?, ?, ?, ?, 'ADMINISTRADOR', 'ACTIVO', TRUE)
+                INSERT INTO account(person_id, email, password_hash, password_salt, password_iterations, role, status, must_change_password)
+                VALUES (?, ?, ?, ?, ?, 'ADMINISTRADOR', 'ACTIVO', TRUE)
                 ON CONFLICT DO NOTHING
-                """, personId.trim(), normalizedEmail, PasswordHashes.hash(password, salt), salt);
+                """, personId.trim(), normalizedEmail,
+                PasswordHashes.hash(password, salt, PasswordHashes.CURRENT_ITERATIONS), salt,
+                PasswordHashes.CURRENT_ITERATIONS);
     }
 }

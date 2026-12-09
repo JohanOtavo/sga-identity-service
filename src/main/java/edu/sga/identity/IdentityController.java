@@ -8,7 +8,6 @@ import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +24,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -38,10 +38,12 @@ public class IdentityController {
     private static final Pattern EMAIL = Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
     private final JdbcTemplate jdbc;
     private final LoginThrottle throttle;
+    private final PasswordResets passwordResets;
 
-    public IdentityController(JdbcTemplate jdbc, LoginThrottle throttle) {
+    public IdentityController(JdbcTemplate jdbc, LoginThrottle throttle, PasswordResets passwordResets) {
         this.jdbc = jdbc;
         this.throttle = throttle;
+        this.passwordResets = passwordResets;
     }
 
     @GetMapping("/branding")
@@ -86,7 +88,14 @@ public class IdentityController {
         // Derivar siempre la contraseña, incluso sin cuenta: un correo sin registrar debe costar lo
         // mismo que uno registrado, para que el tiempo de respuesta no delate cuáles existen (RN-29).
         String salt = found == null ? PasswordHashes.ABSENT_ACCOUNT_SALT : string(found.get("password_salt")).trim();
-        String candidate = PasswordHashes.hash(password, salt);
+        int iterations = found == null ? PasswordHashes.CURRENT_ITERATIONS : ((Number) found.get("password_iterations")).intValue();
+        String candidate = PasswordHashes.hash(password, salt, iterations);
+        // Una cuenta derivada con un factor menor se verificaria mas rapido que un correo sin
+        // cuenta, y esa diferencia volveria a delatar cuales existen. Se completa el trabajo
+        // hasta el factor actual para que todos los caminos cuesten lo mismo.
+        if (iterations < PasswordHashes.CURRENT_ITERATIONS) {
+            PasswordHashes.hash(password, salt, PasswordHashes.CURRENT_ITERATIONS - iterations);
+        }
         boolean granted = found != null && "ACTIVO".equals(found.get("status"))
                 && PasswordHashes.hashMatches(candidate, string(found.get("password_hash")).trim());
         if (!granted) {
@@ -95,6 +104,14 @@ public class IdentityController {
         }
         throttle.clear(email);
         Map<String, Object> account = found;
+        // La contrasena acaba de llegar en claro, asi que este es el unico momento en que se
+        // puede volver a derivar con el factor actual sin pedirsela de nuevo a su dueno.
+        if (iterations < PasswordHashes.CURRENT_ITERATIONS) {
+            String upgraded = PasswordHashes.newSalt();
+            jdbc.update("UPDATE account SET password_hash=?,password_salt=?,password_iterations=? WHERE id=?",
+                    PasswordHashes.hash(password, upgraded, PasswordHashes.CURRENT_ITERATIONS), upgraded,
+                    PasswordHashes.CURRENT_ITERATIONS, account.get("id"));
+        }
         String token = randomToken();
         String csrf = randomToken();
         OffsetDateTime expires = OffsetDateTime.now().plusMinutes(30);
@@ -131,13 +148,15 @@ public class IdentityController {
         String currentPassword = string(body.get("currentPassword"));
         String newPassword = string(body.get("newPassword"));
         if (newPassword.length() < 8 || newPassword.length() > 128) fail(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", "La nueva contraseña debe tener entre 8 y 128 caracteres.");
-        Map<String, Object> account = jdbc.queryForMap("SELECT password_hash, password_salt FROM account WHERE id=?", session.get("accountIdValue"));
-        if (!PasswordHashes.matches(currentPassword, string(account.get("password_salt")).trim(), string(account.get("password_hash")).trim())) {
+        Map<String, Object> account = jdbc.queryForMap("SELECT password_hash, password_salt, password_iterations FROM account WHERE id=?", session.get("accountIdValue"));
+        if (!PasswordHashes.matches(currentPassword, string(account.get("password_salt")).trim(), string(account.get("password_hash")).trim(),
+                ((Number) account.get("password_iterations")).intValue())) {
             fail(HttpStatus.UNAUTHORIZED, "INVALID_CREDENTIALS", "La contraseña actual no es correcta.");
         }
         String salt = PasswordHashes.newSalt();
-        jdbc.update("UPDATE account SET password_hash=?,password_salt=?,must_change_password=FALSE WHERE id=?",
-                PasswordHashes.hash(newPassword, salt), salt, session.get("accountIdValue"));
+        jdbc.update("UPDATE account SET password_hash=?,password_salt=?,password_iterations=?,must_change_password=FALSE WHERE id=?",
+                PasswordHashes.hash(newPassword, salt, PasswordHashes.CURRENT_ITERATIONS), salt,
+                PasswordHashes.CURRENT_ITERATIONS, session.get("accountIdValue"));
         jdbc.update("DELETE FROM account_session WHERE account_id=? AND token_hash<>?", session.get("accountIdValue"), session.get("tokenHash"));
     }
 
@@ -185,9 +204,10 @@ public class IdentityController {
         String salt = PasswordHashes.newSalt();
         try {
             Long id = jdbc.queryForObject("""
-                    INSERT INTO account(person_id,email,password_hash,password_salt,role,status,must_change_password)
-                    VALUES(?,?,?,?,?,'ACTIVO',TRUE) RETURNING id
-                    """, Long.class, personId, email, PasswordHashes.hash(password, salt), salt, role);
+                    INSERT INTO account(person_id,email,password_hash,password_salt,password_iterations,role,status,must_change_password)
+                    VALUES(?,?,?,?,?,?,'ACTIVO',TRUE) RETURNING id
+                    """, Long.class, personId, email, PasswordHashes.hash(password, salt, PasswordHashes.CURRENT_ITERATIONS),
+                    salt, PasswordHashes.CURRENT_ITERATIONS, role);
             return present(jdbc.queryForMap("SELECT * FROM account WHERE id=?", id));
         } catch (DuplicateKeyException exception) {
             fail(HttpStatus.CONFLICT, "ACCOUNT_ALREADY_EXISTS", "El correo o la persona ya tiene una cuenta de acceso.");
@@ -254,6 +274,55 @@ public class IdentityController {
         Integer updated = jdbc.update("UPDATE account SET status='INACTIVO' WHERE person_id=?", Long.toString(personId));
         jdbc.update("DELETE FROM account_session WHERE account_id IN (SELECT id FROM account WHERE person_id=? AND status='INACTIVO')", Long.toString(personId));
         return Map.of("updatedAccounts", updated == null ? 0 : updated);
+    }
+
+    @PostMapping("/password-reset-requests")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public Map<String, Object> requestPasswordReset(@RequestBody Map<String, Object> body) {
+        String email = string(body.get("email")).trim().toLowerCase();
+        if (email.isEmpty() || email.length() > 254 || !EMAIL.matcher(email).matches()) {
+            fail(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", "Ingresa un correo valido.");
+        }
+        if (!PasswordResets.configured()) {
+            fail(HttpStatus.SERVICE_UNAVAILABLE, "MAIL_NOT_CONFIGURED",
+                    "El correo institucional aun no esta configurado. Pide el restablecimiento al administrador.");
+        }
+        // Se responde antes de buscar la cuenta: ni el contenido ni el tiempo de respuesta
+        // distinguen un correo registrado de uno que no lo esta (RN-29).
+        passwordResets.deliver(email);
+        return Map.of("message", "Si el correo corresponde a una cuenta activa, recibiras instrucciones.");
+    }
+
+    @PostMapping("/password-resets")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional
+    public void confirmPasswordReset(@RequestBody Map<String, Object> body) {
+        String token = string(body.get("token"));
+        String newPassword = string(body.get("newPassword"));
+        if (token.length() < 32 || token.length() > 128 || newPassword.length() < 8 || newPassword.length() > 128) {
+            fail(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", "El enlace o la contrasena no cumplen los requisitos.");
+        }
+        // FOR UPDATE OF r bloquea la fila del enlace: si llegan dos peticiones con el mismo
+        // token a la vez, la segunda espera y encuentra used_at ya puesto.
+        List<Map<String, Object>> found = jdbc.queryForList("""
+                SELECT r.account_id FROM password_reset_request r JOIN account a ON a.id = r.account_id
+                WHERE r.token_hash = ? AND r.used_at IS NULL AND r.expires_at > now() AND a.status = 'ACTIVO'
+                FOR UPDATE OF r
+                """, digest(token));
+        if (found.isEmpty()) {
+            fail(HttpStatus.GONE, "RESET_TOKEN_INVALID", "El enlace vencio, ya se uso o no es valido.");
+        }
+        long accountId = ((Number) found.getFirst().get("account_id")).longValue();
+        String salt = PasswordHashes.newSalt();
+        jdbc.update("UPDATE account SET password_hash=?,password_salt=?,password_iterations=?,must_change_password=FALSE WHERE id=?",
+                PasswordHashes.hash(newPassword, salt, PasswordHashes.CURRENT_ITERATIONS), salt,
+                PasswordHashes.CURRENT_ITERATIONS, accountId);
+        // Cualquier otro enlace pendiente deja de servir y las sesiones abiertas se cierran:
+        // si alguien mas conocia la contrasena anterior, pierde el acceso aqui (RN-31).
+        jdbc.update("UPDATE password_reset_request SET used_at=now() WHERE account_id=? AND used_at IS NULL", accountId);
+        jdbc.update("DELETE FROM account_session WHERE account_id=?", accountId);
+        // Quien recupera su cuenta no debe quedar fuera por los intentos fallidos de otro.
+        jdbc.update("DELETE FROM login_attempt WHERE email = (SELECT email FROM account WHERE id=?)", accountId);
     }
 
     private void verifyActivePerson(String personId) {
@@ -360,16 +429,9 @@ public class IdentityController {
                 .sameSite("Lax").path("/").maxAge(maxAge).build();
     }
 
-    private static String randomToken() {
-        byte[] bytes = new byte[32];
-        new java.security.SecureRandom().nextBytes(bytes);
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-    }
+    private static String randomToken() { return Tokens.random(); }
 
-    private static String digest(String value) {
-        try { return java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8))); }
-        catch (java.security.NoSuchAlgorithmException exception) { throw new IllegalStateException(exception); }
-    }
+    private static String digest(String value) { return Tokens.sha256(value); }
 
     private static String string(Object value) { return value instanceof String text ? text : ""; }
     private static boolean validRole(String role) { return ROLES.stream().anyMatch(item -> item.get("code").equals(role)); }
