@@ -9,6 +9,13 @@ spring:
     password: ${DATABASE_PASSWORD:local-only}
   flyway:
     enabled: true
+  task:
+    execution:
+      pool:
+        core-size: 2
+        max-size: 8
+        queue-capacity: 100
+        keep-alive: 30s
   # El correo institucional lo configura cada instalacion. Sin SMTP_HOST ni SMTP_FROM el
   # restablecimiento por autoservicio responde 503 y el administrador sigue siendo la via.
   mail:

@@ -330,7 +330,7 @@ public class IdentityController {
         String serviceToken = System.getenv("SERVICE_API_TOKEN");
         if (serviceUrl == null || serviceToken == null || serviceToken.length() < 32) fail(HttpStatus.SERVICE_UNAVAILABLE, "PERSON_SERVICE_UNAVAILABLE", "El servicio de personas no está configurado.");
         try {
-            Map<?, ?> person = org.springframework.web.client.RestClient.create(serviceUrl).get()
+            Map<?, ?> person = ServiceHttpClient.create(serviceUrl).get()
                     .uri("/v1/people/{id}", personId).header("X-SGA-Service-Token", serviceToken)
                     .retrieve().body(Map.class);
             if (person == null || !"ACTIVO".equals(person.get("status"))) fail(HttpStatus.NOT_FOUND, "PERSON_NOT_FOUND", "La persona no existe o está inactiva.");
