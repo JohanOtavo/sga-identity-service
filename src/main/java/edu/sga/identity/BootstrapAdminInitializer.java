@@ -1,5 +1,6 @@
 package edu.sga.identity;
 
+import edu.sga.identity.domain.PasswordHashes;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.jdbc.core.JdbcTemplate;

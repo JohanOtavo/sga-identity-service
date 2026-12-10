@@ -1,4 +1,4 @@
-package edu.sga.identity;
+package edu.sga.identity.domain;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
